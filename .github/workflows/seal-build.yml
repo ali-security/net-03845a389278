@@ -1,0 +1,142 @@
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run (empty = full suite)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build-test (go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # golang.org/x repos are tested by the Go builders against the two
+        # supported Go releases; go.mod requires go 1.24.0.
+        go: ["1.24.x", "1.25.x"]
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Go version
+        run: go version
+
+      - name: Build
+        run: go build ./...
+
+      - name: Compile tests
+        run: go test -count=1 -run '^$' ./...
+
+      - name: Test
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -o pipefail
+          if [ -n "$TEST_FILTER" ]; then
+            go test -count=1 -v -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/test.log"
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/test.log" || { echo "selected test $t did not run"; exit 1; }
+            done
+          else
+            go test -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/test.log"
+          fi
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/test.log"
+          touch "$log"
+          echo "===== Package results ====="
+          awk '/^(ok|FAIL|\?)[[:space:]]/' "$log"
+          echo "===== Skipped tests (name: reason) ====="
+          # go test -v prints a test's t.Skip message on the lines between its
+          # "=== RUN" and its "--- SKIP" line; remember the first one per test.
+          awk '
+            /^=== (RUN|CONT) / { cur=$3; next }
+            /^[[:space:]]*--- SKIP: / {
+              name=$3; r=reason[name]; if (r == "") r="(no message; parent/unsupported subtest)"
+              print name ": " r; next
+            }
+            /^[[:space:]]*(---|===)/ { next }
+            /^[[:space:]]+[^[:space:]]+\.go:[0-9]+: / {
+              if (cur != "" && reason[cur] == "") { line=$0; sub(/^[[:space:]]+/, "", line); reason[cur]=line }
+            }
+          ' "$log" | sort | uniq
+          echo "Note: 'not supported on linux/amd64' is nettest.SupportsRawSocket()==false (raw/ICMP sockets need CAP_NET_RAW; the suite runs unprivileged); 'ipv6 is not enabled for loopback interface' reflects the GitHub runner's network config; 'external network' skips are the tests' own network guards."
+          echo "===== Totals ====="
+          echo "Top-level+subtests PASSED: $(grep -cE '^[[:space:]]*--- PASS: ' "$log")"
+          echo "Top-level+subtests FAILED: $(grep -cE '^[[:space:]]*--- FAIL: ' "$log")"
+          echo "Top-level+subtests SKIPPED: $(grep -cE '^[[:space:]]*--- SKIP: ' "$log")"
+          echo "Packages ok: $(grep -cE '^ok[[:space:]]' "$log")  Packages FAIL: $(grep -cE '^FAIL[[:space:]]' "$log")  Packages without tests: $(grep -cE '^\?[[:space:]]' "$log")"
+
+      - name: Create module zip
+        if: matrix.go == '1.25.x'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Pack from a copy of the module tree without this seal-only workflow,
+          # so the zip keeps the public member set (upstream ships no .github).
+          src="$RUNNER_TEMP/modsrc"
+          mkdir -p "$src"
+          git ls-files -z --cached --others --exclude-standard | grep -zv '^\.github/workflows/seal-build\.yml$' | xargs -0 cp --parents -t "$src"
+          if [ -d "$src/.github" ]; then find "$src/.github" -depth -type d -empty -delete; fi
+          helper="$RUNNER_TEMP/zipper"
+          mkdir -p "$helper"
+          cat > "$helper/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          out="$RUNNER_TEMP/dist"
+          mkdir -p "$out"
+          cd "$helper"
+          go mod init example.com/zipper
+          GOFLAGS=-mod=mod go get golang.org/x/mod@v0.28.0
+          go run . golang.org/x/net v0.45.0 "$src" "$out/v0.45.0.zip"
+          unzip -l "$out/v0.45.0.zip" | tail -3
+          echo "DIST_DIR=$out" >> "$GITHUB_ENV"
+
+      - name: Upload module zip
+        if: matrix.go == '1.25.x'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-module-zip
+          path: ${{ env.DIST_DIR }}/v0.45.0.zip
+          if-no-files-found: error
